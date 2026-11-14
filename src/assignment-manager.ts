@@ -87,8 +87,11 @@ export interface AssignmentSubmissionConfigDetails {
   fileTypes: string;
   maxSizeBytes: number;
   effectiveMaxSizeBytes?: number;
+  maxSizeBytesExplanation?: string;
   onlineTextEnabled: boolean;
   commentsEnabled: boolean;
+  provenance?: 'moodle_ws_configs' | 'modedit_form_get' | 'default_fallback';
+  rawConfigs?: Array<{ plugin: string; subtype: string; name: string; value: string }>;
 }
 
 export interface AssignmentSettingsDetails {
@@ -209,6 +212,20 @@ export interface VerifyAssignmentUpdateResult {
   courseModuleId: number;
   checks: Record<string, boolean>;
   divergences?: string[];
+  confirmedFields?: string[];
+  divergentFields?: Array<{
+    field: string;
+    expected: any;
+    actual: any;
+    message?: string;
+  }>;
+  unverifiedFields?: string[];
+  reconciliation?: {
+    writeNecessary: boolean;
+    writeSafe: boolean;
+    summary: string;
+    actionRecommended?: 'none' | 'retry_commit' | 'inspect_permissions';
+  };
   currentDetails: AssignmentDetailsResult;
 }
 
@@ -239,6 +256,92 @@ export interface AssignmentAuditEntry {
   verified: boolean;
   status: string;
   error?: string;
+}
+
+/**
+ * Normalizes a comma/semicolon/space-separated string or list of file extensions into
+ * a sorted array of dot-prefixed, lowercased extensions (e.g. ['.pdf', '.zip']).
+ */
+export function normalizeExtensionList(typesStr: string | undefined | null): string[] {
+  if (!typesStr) return [];
+  const clean = String(typesStr).trim();
+  if (!clean || clean === '*') return [];
+  const parts = clean.split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const normalized = new Set<string>();
+  for (const part of parts) {
+    if (!part || part === '*') continue;
+    const ext = part.startsWith('.') ? part : `.${part}`;
+    normalized.add(ext);
+  }
+  return Array.from(normalized).sort();
+}
+
+/**
+ * Checks semantic equality between two sets of file extensions, ignoring order,
+ * whitespace, leading dot presence and case.
+ */
+export function areExtensionSetsEqual(a: string | undefined | null, b: string | undefined | null): boolean {
+  const listA = normalizeExtensionList(a);
+  const listB = normalizeExtensionList(b);
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i++) {
+    if (listA[i] !== listB[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Strictly parses boolean values returned by Moodle configs ('0'/'1', 'false'/'true', 0/1, false/true).
+ */
+export function parseMoodleBoolean(val: any, defaultVal = false): boolean {
+  if (val === undefined || val === null) return defaultVal;
+  if (typeof val === 'boolean') return val;
+  const s = String(val).trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return true;
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off' || s === '') return false;
+  return defaultVal;
+}
+
+/**
+ * Extracts a configuration setting from Moodle's raw configs array.
+ * Robustly matches canonical Moodle structure (c.subtype === 'assignsubmission' && c.plugin === 'file')
+ * as well as legacy/flattened structures (c.plugin === 'assignsubmission_file').
+ * Disambiguates between submission plugins and feedback plugins sharing identical names.
+ */
+export function getSubmissionConfigVal(
+  configs: Array<{ plugin?: string; subtype?: string; name?: string; value?: string }>,
+  targetPlugin: string,
+  targetName: string,
+  targetSubtype = 'assignsubmission'
+): string | undefined {
+  if (!Array.isArray(configs)) return undefined;
+  const normPlugin = targetPlugin.toLowerCase().replace(/^assignsubmission_/, '').replace(/^assignfeedback_/, '');
+  const normName = targetName.toLowerCase();
+  const normSubtype = targetSubtype.toLowerCase();
+
+  for (const c of configs) {
+    if (!c) continue;
+    const cName = String(c.name || '').toLowerCase();
+    if (cName !== normName) continue;
+
+    const cSubtype = String(c.subtype || '').toLowerCase();
+    const cPlugin = String(c.plugin || '').toLowerCase();
+    const cPluginStripped = cPlugin.replace(/^assignsubmission_/, '').replace(/^assignfeedback_/, '');
+
+    // 1. Canonical Moodle: subtype matches and plugin matches stripped or full
+    if (cSubtype === normSubtype && (cPlugin === normPlugin || cPluginStripped === normPlugin)) {
+      return c.value;
+    }
+    // 2. Flattened format (where plugin might be 'assignsubmission_file' without subtype)
+    if (!cSubtype && cPlugin === `${normSubtype}_${normPlugin}`) {
+      return c.value;
+    }
+    // 3. Stripped plugin without conflicting subtype
+    if (!cSubtype && cPluginStripped === normPlugin) {
+      return c.value;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -369,7 +472,7 @@ export function computeAssignmentFingerprint(data: {
     alwaysShowDescription: Boolean(data.alwaysShowDescription),
     fileSubmissionEnabled: Boolean(data.fileSubmissionEnabled),
     maxFiles: data.maxFiles ?? 1,
-    fileTypes: (data.fileTypes || '').toLowerCase().replace(/\s+/g, ''),
+    fileTypes: normalizeExtensionList(data.fileTypes).join(','),
     maxSizeBytes: data.maxSizeBytes ?? 0,
   };
   return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
@@ -862,7 +965,7 @@ export const ASSIGNMENT_FIELD_CONTRACT: Record<string, AssignmentFieldContractEn
     category: 'submissionConfig',
     getValue: (d) => d.submissionConfig.fileSubmissionEnabled,
     compare: (act, exp) => {
-      const expBool = Boolean(exp);
+      const expBool = parseMoodleBoolean(exp);
       const actBool = Boolean(act);
       const matches = actBool === expBool;
       return { matches, message: matches ? undefined : `fileSubmissionEnabled (${actBool}) diverge de ${expBool}` };
@@ -882,10 +985,13 @@ export const ASSIGNMENT_FIELD_CONTRACT: Record<string, AssignmentFieldContractEn
     category: 'submissionConfig',
     getValue: (d) => d.submissionConfig.fileTypes,
     compare: (act, exp) => {
-      const actNorm = String(act || '').toLowerCase().replace(/\s+/g, '');
-      const expNorm = String(exp || '').toLowerCase().replace(/\s+/g, '');
-      const matches = actNorm === expNorm;
-      return { matches, message: matches ? undefined : `fileTypes ("${actNorm}") diverge de "${expNorm}"` };
+      const matches = areExtensionSetsEqual(act, exp);
+      const actNorm = normalizeExtensionList(act).join(',');
+      const expNorm = normalizeExtensionList(exp).join(',');
+      return {
+        matches,
+        message: matches ? undefined : `fileTypes ("${actNorm || (act ?? '')}") diverge do conjunto esperado ("${expNorm || (exp ?? '')}")`,
+      };
     },
   },
   maxSizeBytes: {
@@ -893,8 +999,10 @@ export const ASSIGNMENT_FIELD_CONTRACT: Record<string, AssignmentFieldContractEn
     category: 'submissionConfig',
     getValue: (d) => d.submissionConfig.maxSizeBytes,
     compare: (act, exp) => {
-      const matches = Number(act) === Number(exp);
-      return { matches, message: matches ? undefined : `maxSizeBytes (${act}) diverge de ${exp}` };
+      const actNum = Number(act ?? 0);
+      const expNum = Number(exp ?? 0);
+      const matches = actNum === expNum;
+      return { matches, message: matches ? undefined : `maxSizeBytes (${actNum}) diverge de ${expNum}` };
     },
   },
   onlineTextEnabled: {
@@ -902,7 +1010,7 @@ export const ASSIGNMENT_FIELD_CONTRACT: Record<string, AssignmentFieldContractEn
     category: 'submissionConfig',
     getValue: (d) => d.submissionConfig.onlineTextEnabled,
     compare: (act, exp) => {
-      const expBool = Boolean(exp);
+      const expBool = parseMoodleBoolean(exp);
       const actBool = Boolean(act);
       const matches = actBool === expBool;
       return { matches, message: matches ? undefined : `onlineTextEnabled (${actBool}) diverge de ${expBool}` };
@@ -913,7 +1021,7 @@ export const ASSIGNMENT_FIELD_CONTRACT: Record<string, AssignmentFieldContractEn
     category: 'submissionConfig',
     getValue: (d) => d.submissionConfig.commentsEnabled,
     compare: (act, exp) => {
-      const expBool = Boolean(exp);
+      const expBool = parseMoodleBoolean(exp);
       const actBool = Boolean(act);
       const matches = actBool === expBool;
       return { matches, message: matches ? undefined : `commentsEnabled (${actBool}) diverge de ${expBool}` };
@@ -1231,23 +1339,60 @@ export class MoodleAssignmentManager {
       ? rawAssign.configs
       : [];
 
-    const getConfigVal = (plugin: string, name: string): string | undefined => {
-      return configs.find(
-        (c) =>
-          String(c.plugin).toLowerCase() === plugin.toLowerCase() &&
-          String(c.name).toLowerCase() === name.toLowerCase()
-      )?.value;
-    };
+    let fileSubEnabled = false;
+    let maxFiles = 1;
+    let fileTypes = '';
+    let maxSizeBytes = 0;
+    let onlineTextEnabled = false;
+    let commentsEnabled = false;
+    let provenance: 'moodle_ws_configs' | 'modedit_form_get' | 'default_fallback' = 'default_fallback';
 
-    const fileSubEnabled = getConfigVal('assignsubmission_file', 'enabled') === '1';
-    const maxFilesStr = getConfigVal('assignsubmission_file', 'maxfilesubmissions');
-    const maxFiles = maxFilesStr ? Math.max(1, parseInt(maxFilesStr, 10)) : 1;
-    const fileTypes = getConfigVal('assignsubmission_file', 'filetypeslist') || '';
-    const maxSizeBytesStr = getConfigVal('assignsubmission_file', 'maxsubmissionsizebytes');
-    const maxSizeBytes = maxSizeBytesStr ? parseInt(maxSizeBytesStr, 10) : 0;
+    const hasWsAssignSubmissionConfigs = configs.some(
+      (c) =>
+        String(c.subtype || '').toLowerCase() === 'assignsubmission' ||
+        String(c.plugin || '').toLowerCase().startsWith('assignsubmission_')
+    );
 
-    const onlineTextEnabled = getConfigVal('assignsubmission_onlinetext', 'enabled') === '1';
-    const commentsEnabled = getConfigVal('assignsubmission_comments', 'enabled') === '1';
+    if (hasWsAssignSubmissionConfigs) {
+      provenance = 'moodle_ws_configs';
+      const fileSubVal = getSubmissionConfigVal(configs, 'file', 'enabled');
+      fileSubEnabled = parseMoodleBoolean(fileSubVal, false);
+
+      const maxFilesStr = getSubmissionConfigVal(configs, 'file', 'maxfilesubmissions');
+      maxFiles = maxFilesStr ? Math.max(1, parseInt(maxFilesStr, 10)) : 1;
+
+      fileTypes = getSubmissionConfigVal(configs, 'file', 'filetypeslist') || '';
+
+      const maxSizeBytesStr = getSubmissionConfigVal(configs, 'file', 'maxsubmissionsizebytes');
+      maxSizeBytes = maxSizeBytesStr ? parseInt(maxSizeBytesStr, 10) : 0;
+
+      const onlineTextVal = getSubmissionConfigVal(configs, 'onlinetext', 'enabled');
+      onlineTextEnabled = parseMoodleBoolean(onlineTextVal, false);
+
+      const commentsVal = getSubmissionConfigVal(configs, 'comments', 'enabled');
+      commentsEnabled = parseMoodleBoolean(commentsVal, false);
+    } else if (this.webSession && this.webSession.hasCredentials()) {
+      try {
+        const editPage = await this.webSession.requestPage(`/course/modedit.php?update=${resolvedCmid}`);
+        if (editPage.status === 200 && !editPage.url.includes('/login/')) {
+          const parsedForm = parseAssignmentEditForm(editPage.html);
+          provenance = 'modedit_form_get';
+          fileSubEnabled = parsedForm.fields.get('assignsubmission_file_enabled') === '1';
+          const mf = parsedForm.fields.get('assignsubmission_file_maxfiles');
+          maxFiles = mf ? Math.max(1, parseInt(mf, 10)) : 1;
+          fileTypes =
+            parsedForm.fields.get('assignsubmission_file_filetypes[filetypes]') ||
+            parsedForm.fields.get('assignsubmission_file_filetypes') ||
+            '';
+          const ms = parsedForm.fields.get('assignsubmission_file_maxsizebytes');
+          maxSizeBytes = ms ? parseInt(ms, 10) : 0;
+          onlineTextEnabled = parsedForm.fields.get('assignsubmission_onlinetext_enabled') === '1';
+          commentsEnabled = parsedForm.fields.get('assignsubmission_comments_enabled') === '1';
+        }
+      } catch {
+        provenance = 'default_fallback';
+      }
+    }
 
     // 7. State Fingerprint
     const stateFingerprint = computeAssignmentFingerprint({
@@ -1304,9 +1449,15 @@ export class MoodleAssignmentManager {
         maxFiles,
         fileTypes,
         maxSizeBytes,
-        effectiveMaxSizeBytes: maxSizeBytes === 0 ? this.config.maxDownloadBytes : maxSizeBytes,
+        effectiveMaxSizeBytes: maxSizeBytes > 0 ? maxSizeBytes : undefined,
+        maxSizeBytesExplanation:
+          maxSizeBytes === 0
+            ? '0 indica limite padrão do curso / site (Course upload limit)'
+            : undefined,
         onlineTextEnabled,
         commentsEnabled,
+        provenance,
+        rawConfigs: configs,
       },
       settings: {
         teamSubmission: Boolean(rawAssign.teamsubmission),
@@ -1565,7 +1716,7 @@ export class MoodleAssignmentManager {
 
     if (patch.fileTypes !== undefined) {
       const cleanTypes = patch.fileTypes.trim();
-      if (cleanTypes !== current.submissionConfig.fileTypes) {
+      if (!areExtensionSetsEqual(cleanTypes, current.submissionConfig.fileTypes)) {
         proposedDiff.fileTypes = {
           previous: current.submissionConfig.fileTypes,
           proposed: cleanTypes,
@@ -2044,6 +2195,13 @@ export class MoodleAssignmentManager {
       moduleFound: Boolean(currentDetails.courseModuleId),
     };
     const divergences: string[] = [];
+    const confirmedFields: string[] = [];
+    const divergentFields: Array<{
+      field: string;
+      expected: any;
+      actual: any;
+      message?: string;
+    }> = [];
 
     const verifyKey = (
       key: string,
@@ -2066,12 +2224,29 @@ export class MoodleAssignmentManager {
           this.defaultTimeZone
         );
         checks[checkPrefix] = matches;
-        if (!matches && message) {
-          divergences.push(message);
+        if (matches) {
+          confirmedFields.push(key);
+        } else {
+          if (message) {
+            divergences.push(message);
+          }
+          divergentFields.push({
+            field: key,
+            expected,
+            actual: actualVal,
+            message,
+          });
         }
       } else {
         checks[checkPrefix] = false;
-        divergences.push(`Chave de expectativa desconhecida ou não suportada para verificação: "${key}"`);
+        const msg = `Chave de expectativa desconhecida ou não suportada para verificação: "${key}"`;
+        divergences.push(msg);
+        divergentFields.push({
+          field: key,
+          expected,
+          actual: undefined,
+          message: msg,
+        });
       }
     };
 
@@ -2092,6 +2267,15 @@ export class MoodleAssignmentManager {
     const verified = Object.values(checks).every(Boolean) && divergences.length === 0;
     const status = verified ? 'confirmed' : divergences.length > 0 ? 'divergence' : 'failed';
 
+    const reconciliation = {
+      writeNecessary: !verified && divergentFields.length > 0,
+      writeSafe: verified || divergentFields.every((d) => ['fileSubmissionEnabled', 'maxFiles', 'fileTypes'].includes(d.field)),
+      summary: verified
+        ? 'Todos os campos verificados estão em conformidade com o esperado no Moodle.'
+        : `Divergência detectada em ${divergentFields.length} campo(s): ${divergentFields.map((d) => d.field).join(', ')}.`,
+      actionRecommended: (verified ? 'none' : 'inspect_permissions') as 'none' | 'retry_commit' | 'inspect_permissions',
+    };
+
     return {
       verified,
       status,
@@ -2100,6 +2284,9 @@ export class MoodleAssignmentManager {
       courseModuleId: currentDetails.courseModuleId,
       checks,
       divergences: divergences.length > 0 ? divergences : undefined,
+      confirmedFields,
+      divergentFields: divergentFields.length > 0 ? divergentFields : undefined,
+      reconciliation,
       currentDetails,
     };
   }

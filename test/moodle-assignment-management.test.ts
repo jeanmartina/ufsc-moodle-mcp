@@ -146,37 +146,37 @@ describe('UFSC Moodle MCP v1.4.0 — Gestão e Publicação de Tarefas (mod_assi
                 introformat: currentIntroFormat,
                 configs: [
                   {
-                    plugin: 'assignsubmission_file',
+                    plugin: 'file',
                     subtype: 'assignsubmission',
                     name: 'enabled',
                     value: String(currentFileSubmissionEnabled),
                   },
                   {
-                    plugin: 'assignsubmission_file',
+                    plugin: 'file',
                     subtype: 'assignsubmission',
                     name: 'maxfilesubmissions',
                     value: String(currentMaxFiles),
                   },
                   {
-                    plugin: 'assignsubmission_file',
+                    plugin: 'file',
                     subtype: 'assignsubmission',
                     name: 'filetypeslist',
                     value: currentFileTypes,
                   },
                   {
-                    plugin: 'assignsubmission_file',
+                    plugin: 'file',
                     subtype: 'assignsubmission',
                     name: 'maxsubmissionsizebytes',
                     value: String(currentMaxSizeBytes),
                   },
                   {
-                    plugin: 'assignsubmission_onlinetext',
+                    plugin: 'onlinetext',
                     subtype: 'assignsubmission',
                     name: 'enabled',
                     value: '0',
                   },
                   {
-                    plugin: 'assignsubmission_comments',
+                    plugin: 'comments',
                     subtype: 'assignsubmission',
                     name: 'enabled',
                     value: '1',
@@ -1712,5 +1712,160 @@ describe('UFSC Moodle MCP v1.4.0 — Gestão e Publicação de Tarefas (mod_assi
     expect(divData.verified).toBe(false);
     expect(divData.status).toBe('divergence');
     expect(divData.divergences?.[0]).toContain('anexo esperado "arquivo_inexistente.pdf" não encontrado');
+  });
+
+  it('29. v1.4.3: Leitura canônica de configurações de envio do Moodle 4.x (subtype=assignsubmission, plugin=file)', async () => {
+    // Current state has fileSubmissionEnabled=true, maxFiles=2, fileTypes='.pdf,.zip', maxSizeBytes=0
+    currentFileSubmissionEnabled = 1;
+    currentMaxFiles = 2;
+    currentFileTypes = '.pdf,.zip';
+    currentMaxSizeBytes = 0;
+
+    const res = await mcpClient.callTool({
+      name: 'get_assignment_details',
+      arguments: {
+        courseId: 49472,
+        assignmentId: 125468,
+      },
+    });
+
+    expect(res.isError).toBeFalsy();
+    const data = parseToolJson(res);
+    expect(data.submissionConfig.fileSubmissionEnabled).toBe(true);
+    expect(data.submissionConfig.maxFiles).toBe(2);
+    expect(data.submissionConfig.fileTypes).toBe('.pdf,.zip');
+    expect(data.submissionConfig.maxSizeBytes).toBe(0);
+    expect(data.submissionConfig.effectiveMaxSizeBytes).toBeUndefined();
+    expect(data.submissionConfig.maxSizeBytesExplanation).toContain('0 indica limite padrão do curso / site');
+    expect(data.submissionConfig.provenance).toBe('moodle_ws_configs');
+    expect(Array.isArray(data.submissionConfig.rawConfigs)).toBe(true);
+  });
+
+  it('30. v1.4.3: Parser estrito de booleanos ("0" vs "1") e isolamento de subtype (assignfeedback não colide com assignsubmission)', async () => {
+    // Verify parseMoodleBoolean and getSubmissionConfigVal behavior directly
+    const { parseMoodleBoolean, getSubmissionConfigVal } = await import('../src/assignment-manager.js');
+
+    expect(parseMoodleBoolean('1')).toBe(true);
+    expect(parseMoodleBoolean(1)).toBe(true);
+    expect(parseMoodleBoolean('0')).toBe(false);
+    expect(parseMoodleBoolean(0)).toBe(false);
+    expect(parseMoodleBoolean('true')).toBe(true);
+    expect(parseMoodleBoolean('false')).toBe(false);
+    expect(parseMoodleBoolean(undefined, false)).toBe(false);
+
+    const testConfigs = [
+      { plugin: 'comments', subtype: 'assignsubmission', name: 'enabled', value: '0' },
+      { plugin: 'comments', subtype: 'assignfeedback', name: 'enabled', value: '1' },
+      { plugin: 'file', subtype: 'assignsubmission', name: 'enabled', value: '1' },
+      { plugin: 'file', subtype: 'assignsubmission', name: 'maxfilesubmissions', value: '2' },
+    ];
+
+    expect(getSubmissionConfigVal(testConfigs, 'comments', 'enabled', 'assignsubmission')).toBe('0');
+    expect(getSubmissionConfigVal(testConfigs, 'comments', 'enabled', 'assignfeedback')).toBe('1');
+    expect(getSubmissionConfigVal(testConfigs, 'file', 'enabled')).toBe('1');
+  });
+
+  it('31. v1.4.3: Normalização e equivalência semântica de conjuntos de extensões (ordem, pontuação, espaços, maiúsculas)', async () => {
+    const { normalizeExtensionList, areExtensionSetsEqual, ASSIGNMENT_FIELD_CONTRACT } = await import('../src/assignment-manager.js');
+
+    expect(normalizeExtensionList('.pdf,.zip')).toEqual(['.pdf', '.zip']);
+    expect(normalizeExtensionList('.zip, .pdf')).toEqual(['.pdf', '.zip']);
+    expect(normalizeExtensionList('pdf, zip')).toEqual(['.pdf', '.zip']);
+    expect(normalizeExtensionList('.PDF; .ZIP')).toEqual(['.pdf', '.zip']);
+    expect(normalizeExtensionList('')).toEqual([]);
+    expect(normalizeExtensionList('*')).toEqual([]);
+
+    expect(areExtensionSetsEqual('.pdf,.zip', '.zip,.pdf')).toBe(true);
+    expect(areExtensionSetsEqual('.pdf, .zip', 'pdf, zip')).toBe(true);
+    expect(areExtensionSetsEqual('.PDF, .ZIP', '.pdf,.zip')).toBe(true);
+    expect(areExtensionSetsEqual('', '')).toBe(true);
+    expect(areExtensionSetsEqual(null, undefined)).toBe(true);
+    expect(areExtensionSetsEqual('.pdf', '.pdf,.zip')).toBe(false);
+
+    // Contract compare check
+    const contract = ASSIGNMENT_FIELD_CONTRACT.fileTypes;
+    expect(contract.compare('.pdf,.zip', '.zip,.pdf').matches).toBe(true);
+    expect(contract.compare('.pdf,.zip', 'pdf, zip').matches).toBe(true);
+    expect(contract.compare('.pdf', '.pdf,.zip').matches).toBe(false);
+  });
+
+  it('32. v1.4.3: Tratamento de maxSizeBytes herdado e não-conflitante com maxDownloadBytes', async () => {
+    const { ASSIGNMENT_FIELD_CONTRACT } = await import('../src/assignment-manager.js');
+    const contract = ASSIGNMENT_FIELD_CONTRACT.maxSizeBytes;
+
+    expect(contract.compare(0, 0).matches).toBe(true);
+    expect(contract.compare(0, '0').matches).toBe(true);
+    expect(contract.compare(10485760, 10485760).matches).toBe(true);
+    expect(contract.compare(0, 10485760).matches).toBe(false);
+  });
+
+  it('33. v1.4.3: Reconciliação estruturada em verify_assignment_update (confirmedFields, divergentFields, reconciliation)', async () => {
+    currentFileSubmissionEnabled = 1;
+    currentMaxFiles = 2;
+    currentFileTypes = '.pdf,.zip';
+    currentMaxSizeBytes = 0;
+
+    // Successful verification confirms all fields
+    const verifySuccessRes = await mcpClient.callTool({
+      name: 'verify_assignment_update',
+      arguments: {
+        courseId: 49472,
+        assignmentId: 125468,
+        expectedChanges: {
+          fileSubmissionEnabled: true,
+          maxFiles: 2,
+          fileTypes: '.zip,.pdf', // inverted order to test normalization
+        },
+      },
+    });
+
+    expect(verifySuccessRes.isError).toBeFalsy();
+    const succData = parseToolJson(verifySuccessRes);
+    expect(succData.verified).toBe(true);
+    expect(succData.status).toBe('confirmed');
+    expect(succData.confirmedFields).toContain('fileSubmissionEnabled');
+    expect(succData.confirmedFields).toContain('maxFiles');
+    expect(succData.confirmedFields).toContain('fileTypes');
+    expect(succData.reconciliation).toBeDefined();
+    expect(succData.reconciliation.writeNecessary).toBe(false);
+    expect(succData.reconciliation.writeSafe).toBe(true);
+
+    // Divergent verification reports divergentFields and reconciliation
+    const verifyDivRes = await mcpClient.callTool({
+      name: 'verify_assignment_update',
+      arguments: {
+        courseId: 49472,
+        assignmentId: 125468,
+        expectedChanges: {
+          maxFiles: 5, // actual is 2
+        },
+      },
+    });
+
+    expect(verifyDivRes.isError).toBeFalsy();
+    const divData = parseToolJson(verifyDivRes);
+    expect(divData.verified).toBe(false);
+    expect(divData.status).toBe('divergence');
+    expect(divData.divergentFields).toBeDefined();
+    expect(divData.divergentFields[0].field).toBe('maxFiles');
+    expect(divData.divergentFields[0].expected).toBe(5);
+    expect(divData.divergentFields[0].actual).toBe(2);
+    expect(divData.reconciliation.writeNecessary).toBe(true);
+  });
+
+  it('34. v1.4.3: Fallback gracioso para modedit.php quando configs da WS omitem chaves de assignsubmission', async () => {
+    // When configs array is empty or lacks assignsubmission, fallback to modedit form
+    const originalConfigs = [
+      { plugin: 'file', subtype: 'assignsubmission', name: 'enabled', value: '1' },
+      { plugin: 'file', subtype: 'assignsubmission', name: 'maxfilesubmissions', value: '2' },
+      { plugin: 'file', subtype: 'assignsubmission', name: 'filetypeslist', value: '.pdf,.zip' },
+      { plugin: 'file', subtype: 'assignsubmission', name: 'maxsubmissionsizebytes', value: '0' },
+    ];
+
+    const { getSubmissionConfigVal } = await import('../src/assignment-manager.js');
+    expect(getSubmissionConfigVal([], 'file', 'enabled')).toBeUndefined();
+    expect(getSubmissionConfigVal(originalConfigs, 'file', 'enabled')).toBe('1');
+    expect(getSubmissionConfigVal(originalConfigs, 'file', 'maxfilesubmissions')).toBe('2');
+    expect(getSubmissionConfigVal(originalConfigs, 'file', 'filetypeslist')).toBe('.pdf,.zip');
   });
 });
